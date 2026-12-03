@@ -45,6 +45,12 @@ if [[ $(uname -m) == x86_64 ]]; then
     simd_flags=(-Xcompiler=-mavx2 -Xcompiler=-mfma)
 fi
 
+gl_flag=(-lGL)
+if ! ldconfig -p | grep -q 'libGL\.so '; then
+    gl_so=$(ldconfig -p | awk '/libGL\.so\.1/{print $NF; exit}')
+    [[ -n $gl_so ]] && gl_flag=("$gl_so")
+fi
+
 env_macro=$(printf '%s' "$env" | tr '[:lower:]-' '[:upper:]_')
 mkdir -p "$build"
 
@@ -59,6 +65,6 @@ mkdir -p "$build"
     src/pufferl.cu "$raylib/lib/libraylib.a" \
     -L"$cuda_home/lib64" "${nccl_lflag[@]}" \
     -lcudart -lnccl -lnvidia-ml -lcublas -lcusolver -lcurand \
-    -lGL -lm -Xlinker=-lpthread -lgomp \
+    "${gl_flag[@]}" -lm -Xlinker=-lpthread -lgomp \
     "$@" -o "$build/puffer"
 printf 'Built %s/puffer\n' "$build"
