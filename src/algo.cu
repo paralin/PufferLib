@@ -2133,6 +2133,8 @@ struct PPOKernelArgs {
     int T_seq, A_total, N;
     ValueHead value_head;
     bool is_continuous;
+    bool spo;
+    bool dealias_time;
 };
 
 // Channels of the per-block advantage partials: free-row count, sum, sum of squares.
@@ -2236,7 +2238,8 @@ __global__ void cache_imp_and_v(
         precision_t* __restrict__ value_out,
         float* __restrict__ logps,
         float* __restrict__ new_lp_out,
-        ValueHead value_head) {
+        ValueHead value_head,
+        bool dealias_time = false) {
     int NT = (int)dec_out.shape[0] * (int)dec_out.shape[1];
     int fused_cols = (int)dec_out.shape[2];
     int A_total = fused_cols - value_cols(value_head);
@@ -2262,7 +2265,7 @@ __global__ void cache_imp_and_v(
     } else {
 #ifdef PUF_CONDITIONAL_GROUPS
         new_lp = ConditionalLogProb(logits + logits_base,
-            actions + idx * NUM_ATNS, logps + at_base);
+            actions + idx * NUM_ATNS, logps + at_base, dealias_time);
 #else
 #ifdef PUFFER_NETHACK
         int verb = (int)actions[idx * NUM_ATNS];
@@ -2306,7 +2309,8 @@ Prec arch_forward_train(Arch* p, Weights& w,
         Activations& activations, Prec x,
         Prec state, Prec terminals, int agent_off,
         TrainGraph& g, Prec logstd, int* act_sizes,
-        float* logps, float* new_lp, ValueHead value_head, cudaStream_t stream) {
+        float* logps, float* new_lp, ValueHead value_head,
+        bool dealias_time, cudaStream_t stream) {
     int B = x.shape[0], TT = x.shape[1];
     Prec h = p->encoder.forward(w.encoder,
         activations.encoder, *puf_squeeze(&x, 0), stream);
@@ -2317,7 +2321,8 @@ Prec arch_forward_train(Arch* p, Weights& w,
     Prec dec = *puf_unsqueeze(&dec_out, 0, B, TT);
     cache_imp_and_v<<<grid_size(B * TT), BLOCK_SIZE, 0, stream>>>(
         dec, g.mb_actions.data, g.mb_logprobs.data, g.mb_action_mask.data,
-        g.mb_expert.data, logstd, act_sizes, g.mb_imp.data, g.mb_gae_v.data, logps, new_lp, value_head);
+        g.mb_expert.data, logstd, act_sizes, g.mb_imp.data, g.mb_gae_v.data,
+        logps, new_lp, value_head, dealias_time);
     return dec;
 }
 
@@ -2394,20 +2399,33 @@ __global__ void ppo_loss_compute(
             : value_clipped_loss(to_float(a.values_pred[logits_base]),
                 to_float(g.values[nt]), ret, a.vf_clip_coef,
                 free * inv_NT * a.vf_coef, a.grad_values_pred + nt));
-        float clip_lo = 1.0f - a.clip_coef;
-        float clip_hi = 1.0f + a.clip_coef;
-        float ratio_clipped = fmaxf(clip_lo, fminf(clip_hi, ratio));
         float weight = g.importance ? g.importance[nt / a.T_seq] : 1.0f;
         float wa = -weight * adv_for_pg * free;
-        float pg_loss1 = wa * ratio;
-        float pg_loss2 = wa * ratio_clipped;
-        float pg_loss = fmaxf(pg_loss1, pg_loss2);
-        float d_ratio = wa * inv_NT;
-        if (pg_loss2 > pg_loss1 && (ratio <= clip_lo || ratio >= clip_hi)) {
-            d_ratio = 0.0f;
+        float pg_loss, d_new_logp;
+        if (a.spo) {
+            // Simple Policy Optimization (Xie et al., ICML 2025): quadratic TV
+            // trust-region penalty around ratio = 1, clamped at r <= 10 for
+            // stability on near-zero old-policy logits.
+            float r_spo = fminf(ratio, 10.0f);
+            float diff = r_spo - 1.0f;
+            float abs_wa = fabsf(wa);
+            pg_loss = wa * r_spo + (abs_wa / (2.0f * a.clip_coef)) * diff * diff;
+            float d_ratio = (wa + (abs_wa / a.clip_coef) * diff) * inv_NT;
+            d_new_logp = expert ? -expert_weight * weight * inv_NT : d_ratio * r_spo;
+        } else {
+            float clip_lo = 1.0f - a.clip_coef;
+            float clip_hi = 1.0f + a.clip_coef;
+            float ratio_clipped = fmaxf(clip_lo, fminf(clip_hi, ratio));
+            float pg_loss1 = wa * ratio;
+            float pg_loss2 = wa * ratio_clipped;
+            pg_loss = fmaxf(pg_loss1, pg_loss2);
+            float d_ratio = wa * inv_NT;
+            if (pg_loss2 > pg_loss1 && (ratio <= clip_lo || ratio >= clip_hi)) {
+                d_ratio = 0.0f;
+            }
+            d_new_logp = expert ? -expert_weight * weight * inv_NT : d_ratio * ratio;
         }
         float imitation = expert ? -expert_weight * a.new_logprobs[nt] : 0.0f;
-        float d_new_logp = expert ? -expert_weight * weight * inv_NT : d_ratio * ratio;
 
         // Free rows also imitate the teacher's sampled action, an unbiased
         // estimate of the cross-entropy to its distribution.
@@ -2436,10 +2454,11 @@ __global__ void ppo_loss_compute(
         } else {
 #ifdef PUF_CONDITIONAL_GROUPS
             if (teacher) {
-                teacher_nll = -ConditionalScore(a.grad_logits + at_base, teacher);
+                teacher_nll = -ConditionalScore(a.grad_logits + at_base, teacher, a.dealias_time);
             }
             total_entropy = ConditionalGradient(a.grad_logits + at_base,
-                g.actions + nt * a.num_atns, d_new_logp, teacher, d_teacher, d_entropy_term);
+                g.actions + nt * a.num_atns, d_new_logp, teacher, d_teacher, d_entropy_term,
+                a.dealias_time);
 #else
 #ifdef PUFFER_NETHACK
             int verb = (int)g.actions[nt * a.num_atns];
@@ -2589,7 +2608,7 @@ void ppo_loss_fwd_bwd(
         int* act_sizes, float* losses_acc,
         float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
         const float* teacher_coef, PPOBufs& bufs, ValueHead value_head, bool is_continuous,
-        bool norm_adv, cudaStream_t stream) {
+        bool norm_adv, cudaStream_t stream, bool spo = false, bool dealias_time = false) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
     int A_total = fused_cols - value_cols(value_head);  // value columns follow the logits
     int total = N * T;
@@ -2635,6 +2654,8 @@ void ppo_loss_fwd_bwd(
         .T_seq = T, .A_total = A_total, .N = N,
         .value_head = value_head,
         .is_continuous = is_continuous,
+        .spo = spo,
+        .dealias_time = dealias_time,
     };
     ppo_loss_compute<<<ppo_grid, PPO_THREADS, 0, stream>>>(
             bufs.ppo_partials.data, args, graph_args);

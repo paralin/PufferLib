@@ -328,6 +328,8 @@ typedef struct {
     float min_ent_coef_ratio;
     bool anneal_ent_coef;
     bool norm_adv;
+    bool spo;
+    bool dealias_time;
     float teacher_weight;
     long teacher_steps;
     float gamma;
@@ -681,7 +683,8 @@ __global__ void sample_logits(
         curandStatePhilox4_32_10_t* rng_states,
         precision_t* action_mask,  // (B, A_total); always allocated
         int mask_stride,
-        ValueHead value_head) {
+        ValueHead value_head,
+        bool dealias_time = false) {
     int B = dec_out.shape[0];
     int fused_cols = dec_out.shape[1];
     int num_atns = NUM_ATNS;
@@ -718,7 +721,7 @@ __global__ void sample_logits(
     } else {
 #ifdef PUF_CONDITIONAL_GROUPS
         total_log_prob = ConditionalSample(logits + logits_base,
-            actions + idx * num_atns, &state);
+            actions + idx * num_atns, &state, dealias_time);
         for (int h = 0; h < num_atns; ++h) {
             env_actions[idx * num_atns + h] = actions[idx * num_atns + h];
         }
@@ -914,7 +917,8 @@ static void teacher_sample(PuffeRL* pufferl, int buf, int t, int sub, int n,
     sample_logits<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
         dec, Prec{}, pufferl->act_sizes, actions.data, actions.data,
         scratch, scratch + n, pufferl->rng_states[buf],
-        mask.data, (int)rollouts.action_mask.shape[2], teacher->value_head);
+        mask.data, (int)rollouts.action_mask.shape[2], teacher->value_head,
+        pufferl->hypers.dealias_time);
 }
 
 static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
@@ -1013,7 +1017,8 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             act_b.data, env->actions.data + (long)sub * act_cols,
             lp_b.data, val_b.data,
             pufferl->rng_states[buf] + off,
-            mask_b.data, mask_stride, pol->value_head);
+            mask_b.data, mask_stride, pol->value_head,
+            hypers->dealias_time);
         if (!pol->frozen) {
             Prec expert_b = puf_slice(rollouts.expert, t, sub, n);
             apply_expert<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(expert_b.data,
@@ -1892,7 +1897,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             pufferl->train_activs, graph.mb_obs, graph.mb_state,
             graph.mb_terminals, dest_off, graph, p_logstd,
             pufferl->act_sizes, pufferl->ppo_bufs.grad_logits.data,
-            pufferl->ppo_bufs.new_logprobs.data, hypers->value_head, stream);
+            pufferl->ppo_bufs.new_logprobs.data, hypers->value_head,
+            hypers->dealias_time, stream);
         if (hypers->klpo) {
 #ifdef PUF_CONDITIONAL_GROUPS
             int blocks = grid_size(Nmb * Tmb);
@@ -1919,7 +1925,7 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
                 hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
                 pufferl->ppo_bufs.ent_coef, pufferl->ppo_bufs.teacher_coef,
                 pufferl->ppo_bufs, hypers->value_head, pufferl->is_continuous,
-                hypers->norm_adv, stream);
+                hypers->norm_adv, stream, hypers->spo, hypers->dealias_time);
         }
 
         Float grad_logits = pufferl->ppo_bufs.grad_logits;
@@ -2409,6 +2415,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .min_ent_coef_ratio = puf_ini_get(ini, "train", "min_ent_coef_ratio"),
         .anneal_ent_coef = puf_ini_get(ini, "train", "anneal_ent_coef") != 0,
         .norm_adv = puf_ini_get(ini, "train", "norm_adv") != 0,
+        .spo = puf_ini_get(ini, "train", "spo") != 0,
+        .dealias_time = puf_ini_get(ini, "train", "dealias_time") != 0,
         .teacher_weight = (float)puf_ini_get(ini, "train", "teacher_weight"),
         .teacher_steps = (long)puf_ini_get(ini, "train", "teacher_steps"),
         .gamma = puf_ini_get(ini, "train", "gamma"),

@@ -49,7 +49,8 @@ __device__ void ConditionalTable(const precision_t* logits, float* logps, int n)
 }
 
 // ConditionalScore returns the log probability of a factor chain from cached tables.
-__device__ float ConditionalScore(const float* logps, const float* actions) {
+__device__ float ConditionalScore(const float* logps, const float* actions,
+        bool dealias_time = false) {
     float result = 0;
     int offset = 0;
     for (int group = 0; group < kConditionalGroupCount; ++group) {
@@ -59,8 +60,10 @@ __device__ float ConditionalScore(const float* logps, const float* actions) {
         int initial = (int)actions[3 * group];
         int final = (int)actions[3 * group + 1];
         int time = (int)actions[3 * group + 2];
-        result += logps[offset + initial] + logps[final_base + initial * size + final]
-            + logps[time_base + (initial * size + final) * kConditionalTimes + time];
+        result += logps[offset + initial] + logps[final_base + initial * size + final];
+        if (!dealias_time || initial != final) {
+            result += logps[time_base + (initial * size + final) * kConditionalTimes + time];
+        }
         offset = time_base + size * size * kConditionalTimes;
     }
     return result;
@@ -68,7 +71,7 @@ __device__ float ConditionalScore(const float* logps, const float* actions) {
 
 // ConditionalLogProb caches every table and scores the sampled factor chain.
 __device__ float ConditionalLogProb(const precision_t* logits,
-        const float* actions, float* logps) {
+        const float* actions, float* logps, bool dealias_time = false) {
     int offset = 0;
     for (int group = 0; group < kConditionalGroupCount; ++group) {
         int size = ConditionalGroupSize(group);
@@ -79,13 +82,16 @@ __device__ float ConditionalLogProb(const precision_t* logits,
             int row = final_base + initial * size;
             ConditionalTable(logits + row, logps + row, size);
             for (int final = 0; final < size; ++final) {
+                if (dealias_time && initial == final) {
+                    continue;
+                }
                 row = time_base + (initial * size + final) * kConditionalTimes;
                 ConditionalTable(logits + row, logps + row, kConditionalTimes);
             }
         }
         offset = time_base + size * size * kConditionalTimes;
     }
-    return ConditionalScore(logps, actions);
+    return ConditionalScore(logps, actions, dealias_time);
 }
 
 // ConditionalDraw samples one table and accumulates its selected log mass.
@@ -111,7 +117,7 @@ __device__ int ConditionalDraw(const precision_t* logits, int n,
 
 // ConditionalSample writes the complete factor chain and its log probability.
 __device__ float ConditionalSample(const precision_t* logits, float* actions,
-        curandStatePhilox4_32_10_t* rng) {
+        curandStatePhilox4_32_10_t* rng, bool dealias_time = false) {
     float logp = 0;
     int offset = 0;
     for (int group = 0; group < kConditionalGroupCount; ++group) {
@@ -120,8 +126,11 @@ __device__ float ConditionalSample(const precision_t* logits, float* actions,
         int final_base = offset + size;
         int final = ConditionalDraw(logits + final_base + initial * size, size, rng, &logp);
         int time_base = final_base + size * size;
-        int time = ConditionalDraw(logits + time_base + (initial * size + final)
-            * kConditionalTimes, kConditionalTimes, rng, &logp);
+        int time = 0;
+        if (!dealias_time || initial != final) {
+            time = ConditionalDraw(logits + time_base + (initial * size + final)
+                * kConditionalTimes, kConditionalTimes, rng, &logp);
+        }
         actions[3 * group] = initial;
         actions[3 * group + 1] = final;
         actions[3 * group + 2] = time;
@@ -150,7 +159,8 @@ __device__ float ChainGradient(bool on_path, bool selected, float probability, f
 // times that of teacher when teacher is set. Entropy includes every
 // conditional table, weighted by its prefix.
 __device__ float ConditionalGradient(float* logps, const float* actions, float d_logp,
-        const float* teacher, float d_teacher, float d_entropy) {
+        const float* teacher, float d_teacher, float d_entropy,
+        bool dealias_time = false) {
     float total_entropy = 0;
     int offset = 0;
     for (int group = 0; group < kConditionalGroupCount; ++group) {
@@ -175,6 +185,13 @@ __device__ float ConditionalGradient(float* logps, const float* actions, float d
             for (int final = 0; final < size; ++final) {
                 float final_probability = expf(logps[final_row + final]);
                 int time_row = time_base + (initial * size + final) * kConditionalTimes;
+                if (dealias_time && initial == final) {
+                    time_entropies[final] = 0.0f;
+                    for (int time = 0; time < kConditionalTimes; ++time) {
+                        logps[time_row + time] = 0.0f;
+                    }
+                    continue;
+                }
                 float time_entropy = ConditionalEntropy(logps + time_row, kConditionalTimes);
                 time_entropies[final] = time_entropy;
                 expected_time_entropy += final_probability * time_entropy;
