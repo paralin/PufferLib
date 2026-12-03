@@ -8,17 +8,19 @@ constexpr int kConditionalGroupCount = sizeof(kConditionalGroups) / sizeof(int);
 constexpr int kConditionalTimes = PUF_CONDITIONAL_TIMES;
 static_assert(NUM_ATNS == 3 * kConditionalGroupCount);
 
-constexpr int ConditionalWidth() {
+__host__ __device__ constexpr int ConditionalWidth() {
+    constexpr int groups[] = PUF_CONDITIONAL_GROUPS;
     int width = 0;
-    for (int size : kConditionalGroups) {
+    for (int size : groups) {
         width += size + size * size * (1 + kConditionalTimes);
     }
     return width;
 }
 
-constexpr int ConditionalMaxGroup() {
+__host__ __device__ constexpr int ConditionalMaxGroup() {
+    constexpr int groups[] = PUF_CONDITIONAL_GROUPS;
     int maximum = 0;
-    for (int size : kConditionalGroups) {
+    for (int size : groups) {
         maximum = size > maximum ? size : maximum;
     }
     return maximum;
