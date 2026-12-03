@@ -48,7 +48,7 @@ fi
 gl_flag=(-lGL)
 if ! ldconfig -p | grep -q 'libGL\.so '; then
     gl_so=$(ldconfig -p | awk '/libGL\.so\.1/{print $NF; exit}')
-    [[ -n $gl_so ]] && gl_flag=("$gl_so")
+    [[ -n $gl_so ]] && gl_flag=(-Xlinker="$gl_so")
 fi
 
 env_macro=$(printf '%s' "$env" | tr '[:lower:]-' '[:upper:]_')
