@@ -11,7 +11,7 @@ struct Replay {
 
 void RegisterReplay(Replay* replay, Allocator* alloc, int rows, int samples,
         int horizon, int inputs, int actions, int mask, int layers, int hidden, bool klpo,
-        bool teacher) {
+        bool teacher, bool grpo) {
     replay->advantages = {.shape = {rows, horizon}};
     replay->returns = {.shape = {rows, horizon}};
     replay->state = {.shape = {layers, samples, hidden}};
@@ -25,7 +25,7 @@ void RegisterReplay(Replay* replay, Allocator* alloc, int rows, int samples,
     alloc_register(alloc, &replay->cdf);
     alloc_register(alloc, &replay->importance);
     register_rollout_buffers(&replay->batch, alloc, samples, horizon, inputs, actions, mask, klpo,
-        teacher);
+        teacher, grpo);
     cudaMalloc((void**)&replay->indices, samples * sizeof(int));
     cudaMalloc((void**)&replay->beta, sizeof(float));
 }
@@ -131,6 +131,11 @@ void GatherReplay(Replay* replay, const RolloutBuf& source, Prec state,
         ReplayGather<<<grid_size(samples * action_width), BLOCK_SIZE, 0, stream>>>(
             replay->batch.teacher.data, source.teacher.data, replay->indices, samples,
             action_width);
+    }
+    if (source.group_adv.data) {
+        ReplayGather<<<grid_size(samples * horizon), BLOCK_SIZE, 0, stream>>>(
+            replay->batch.group_adv.data, source.group_adv.data, replay->indices, samples,
+            horizon);
     }
     ReplayGatherState<<<grid_size(numel(replay->state.shape)), BLOCK_SIZE, 0, stream>>>(
         replay->state, state, replay->indices);

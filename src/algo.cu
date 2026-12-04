@@ -2009,6 +2009,7 @@ struct TrainGraph {
     Prec mb_returns;     // view: aliases mb_gae_v after GAE (V+A)
     Prec mb_action_mask; // view (B, T, mask_size)
     Prec mb_expert;      // view (B, T) imitation weight; NaN for free rows
+    Prec mb_group_adv;   // view (B, T) RLOO group advantage; NaN for non-group rows
     Float mb_teacher;    // view (B, T, num_atns) teacher's action; null without a teacher
     Prec mb_imp;         // scratch
     Prec mb_gae_v;       // scratch: live V in, overwritten with returns
@@ -2718,14 +2719,145 @@ __device__ __forceinline__ void adv_st(precision_t* p, const float* o) {
     }
 }
 
+// Open-addressed hash table slot for bank-group RLOO returns within one rollout.
+struct GrpoSlot {
+    int key;
+    int count;
+    float sum;
+};
+static constexpr int GRPO_HT_SIZE = 4096;
+
+__device__ __forceinline__ int grpo_hash(int key) {
+    unsigned int h = (unsigned int)key * 2654435761u;
+    return (int)(h & (GRPO_HT_SIZE - 1));
+}
+
+// Pass 1: accumulate completed bank-group branch returns into ht.
+// A branch is a contiguous run of free steps (isnan(expert)) with the same
+// positive group_id starting cleanly after a burn-in or terminal and ending at
+// terminals[t + 1] > 0.5 (same R_{t+1}, D_{t+1} indexing as puff_advantage).
+__global__ void grpo_collect_kernel(const float* group_ids,
+        const precision_t* rewards, const precision_t* terminals,
+        const precision_t* expert, GrpoSlot* ht,
+        float gamma, int num_rows, int horizon, const float* current_gamma = NULL) {
+    if (current_gamma) {
+        gamma = *current_gamma;
+    }
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= num_rows) return;
+    int off = row * horizon;
+    int t = 0;
+    while (t < horizon - 1) {
+        int gid = (int)group_ids[off + t];
+        if (gid <= 0 || !isnan(to_float(expert[off + t]))) {
+            t++;
+            continue;
+        }
+        bool clean_start = (t > 0) && (!isnan(to_float(expert[off + t - 1]))
+            || to_float(terminals[off + t]) > 0.5f);
+        float ret = 0.0f;
+        float disc = 1.0f;
+        bool completed = false;
+        while (t < horizon - 1 && (int)group_ids[off + t] == gid
+                && isnan(to_float(expert[off + t]))) {
+            ret += disc * to_float(rewards[off + t + 1]);
+            disc *= gamma;
+            bool done = to_float(terminals[off + t + 1]) > 0.5f;
+            t++;
+            if (done) {
+                completed = true;
+                break;
+            }
+        }
+        if (clean_start && completed) {
+            int slot = grpo_hash(gid);
+            for (int p = 0; p < GRPO_HT_SIZE; ++p) {
+                int prev = atomicCAS(&ht[slot].key, 0, gid);
+                if (prev == 0 || prev == gid) {
+                    atomicAdd(&ht[slot].count, 1);
+                    atomicAdd(&ht[slot].sum, ret);
+                    break;
+                }
+                slot = (slot + 1) & (GRPO_HT_SIZE - 1);
+            }
+        }
+    }
+}
+
+// Pass 2: assign unbiased leave-one-out (RLOO) advantages to every free step of
+// each completed branch whose group has at least 2 completed branches.
+__global__ void grpo_assign_kernel(const float* group_ids,
+        const precision_t* rewards, const precision_t* terminals,
+        const precision_t* expert, const GrpoSlot* ht,
+        precision_t* group_adv, float gamma, int num_rows, int horizon,
+        const float* current_gamma = NULL) {
+    if (current_gamma) {
+        gamma = *current_gamma;
+    }
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= num_rows) return;
+    int off = row * horizon;
+    precision_t nan_val = from_float(NAN);
+    for (int i = 0; i < horizon; ++i) {
+        group_adv[off + i] = nan_val;
+    }
+    int t = 0;
+    while (t < horizon - 1) {
+        int gid = (int)group_ids[off + t];
+        if (gid <= 0 || !isnan(to_float(expert[off + t]))) {
+            t++;
+            continue;
+        }
+        int start_t = t;
+        bool clean_start = (t > 0) && (!isnan(to_float(expert[off + t - 1]))
+            || to_float(terminals[off + t]) > 0.5f);
+        float ret = 0.0f;
+        float disc = 1.0f;
+        bool completed = false;
+        while (t < horizon - 1 && (int)group_ids[off + t] == gid
+                && isnan(to_float(expert[off + t]))) {
+            ret += disc * to_float(rewards[off + t + 1]);
+            disc *= gamma;
+            bool done = to_float(terminals[off + t + 1]) > 0.5f;
+            t++;
+            if (done) {
+                completed = true;
+                break;
+            }
+        }
+        if (clean_start && completed) {
+            int slot = grpo_hash(gid);
+            for (int p = 0; p < GRPO_HT_SIZE; ++p) {
+                int k = ht[slot].key;
+                if (k == 0) break;
+                if (k == gid) {
+                    int count = ht[slot].count;
+                    if (count >= 2) {
+                        float rloo = ((float)count * ret - ht[slot].sum) / (float)(count - 1);
+                        precision_t adv_val = from_float(rloo);
+                        for (int s = start_t; s < t; ++s) {
+                            group_adv[off + s] = adv_val;
+                        }
+                    }
+                    break;
+                }
+                slot = (slot + 1) & (GRPO_HT_SIZE - 1);
+            }
+        }
+    }
+}
+
 // GAE / full truncated IS (V-trace ρ/c): ρ̄ on δ, c̄ on λ product.
 // Same R_{t+1},D_{t+1} indexing as classic puffer_advantage.
+// When group_adv is non-NULL, finite entries replace adv (critic-free RLOO)
+// while returns keep the GAE/V-trace target so the critic stays calibrated.
 __global__ void puff_advantage(const precision_t* values,
         const precision_t* rewards, const precision_t* dones,
         const precision_t* importance, precision_t* advantages,
         precision_t* returns,
         float gamma, float lambda, float rho_clip, float c_clip,
-        int num_steps, int horizon, const float* current_gamma = NULL) {
+        int num_steps, int horizon, const float* current_gamma = NULL,
+        const precision_t* group_adv = NULL) {
     if (current_gamma) {
         gamma = *current_gamma;
     }
@@ -2768,6 +2900,14 @@ __global__ void puff_advantage(const precision_t* values,
         #pragma unroll
         for (int i = 0; i < ADV_VEC_WIDTH; i++) {
             ret[i] = v[i] + adv[i];
+        }
+        if (group_adv) {
+            float ga[ADV_VEC_WIDTH];
+            adv_ld(group_adv + base, ga);
+            #pragma unroll
+            for (int i = 0; i < ADV_VEC_WIDTH; i++) {
+                if (!isnan(ga[i])) adv[i] = ga[i];
+            }
         }
         adv_st(advantages + base, adv);
         adv_st(returns + base, ret);

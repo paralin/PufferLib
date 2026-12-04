@@ -811,6 +811,7 @@ int main(int argc, char** argv) {
     // scratch. All-ones bytes are NaN floats.
     float* expert_weights = malloc(n_agt * sizeof(float));
     float* expert_actions = calloc(n_atn, sizeof(float));
+    float* group_ids = calloc(n_agt, sizeof(float));
     memset(expert_weights, 0xff, n_agt * sizeof(float));
     for (int i = 0; i < env.num_agents; i++) {
         env.agents[i].observations = observations + i * OBS_SIZE;
@@ -820,6 +821,7 @@ int main(int argc, char** argv) {
         env.agents[i].action_mask = masks + i * act_n;
         env.agents[i].expert_weight = expert_weights + i;
         env.agents[i].expert_actions = expert_actions + i * NUM_ATNS;
+        env.agents[i].group_id = group_ids + i;
         env.agents[i].policy = 0;
     }
     puf_reset(&env);

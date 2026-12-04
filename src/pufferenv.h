@@ -33,6 +33,8 @@ typedef struct Agent {
     // advances the recurrent state. NaN marks a free row.
     float* expert_weight;
     float* expert_actions;
+    // Positive integer group ID for critic-free RLOO/GRPO bank branches; 0 for normal rows.
+    float* group_id;
     int policy;
 } Agent;
 

@@ -330,6 +330,7 @@ typedef struct {
     bool norm_adv;
     bool spo;
     bool dealias_time;
+    bool grpo;
     bool aim_on_combat;
     float teacher_weight;
     long teacher_steps;
@@ -379,6 +380,8 @@ struct RolloutBuf {
     Prec rewards;
     Prec terminals;
     Prec expert;        // (horizon, agents) imitation weight; NaN for free rows
+    Float group_ids;    // (horizon, agents) bank-group ID; 0 for normal rows
+    Prec group_adv;     // (agents, horizon) RLOO group advantage; NaN for non-group rows
     Float teacher;      // (horizon, agents, num_atns) teacher's sampled action
     Float behavior;     // KLPO historical normalized conditional tables, fp32
     Float targets;      // KLPO complete-episode feedback; NaN for incomplete edges
@@ -389,7 +392,8 @@ struct RolloutBuf {
 // alloc_register stores the shape and data pointer.
 // Memory is only allocated after all buffers are registered.
 void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
-        int T, int B, int input_size, int num_atns, int mask_size, bool klpo, bool teacher) {
+        int T, int B, int input_size, int num_atns, int mask_size, bool klpo, bool teacher,
+        bool grpo = false) {
     memset(bufs, 0, sizeof(*bufs));
     bufs->observations = {.shape = {T, B, input_size}};
     bufs->actions      = {.shape = {T, B, num_atns}};
@@ -410,6 +414,12 @@ void register_rollout_buffers(RolloutBuf* bufs, Allocator* alloc,
     if (teacher) {
         bufs->teacher = {.shape = {T, B, num_atns}};
         alloc_register(alloc, &bufs->teacher);
+    }
+    if (grpo) {
+        bufs->group_ids = {.shape = {T, B}};
+        bufs->group_adv = {.shape = {T, B}};
+        alloc_register(alloc, &bufs->group_ids);
+        alloc_register(alloc, &bufs->group_adv);
     }
     if (klpo) {
         bufs->behavior = {.shape = {T, B, mask_size}};
@@ -456,6 +466,9 @@ RolloutBuf rollout_time_view(RolloutBuf* base, int start_t, int T) {
     if (base->teacher.data) {
         view.teacher = puf_time_view(base->teacher, start_t, T);
     }
+    if (base->group_ids.data) {
+        view.group_ids = puf_time_view(base->group_ids, start_t, T);
+    }
     if (base->behavior.data) {
         view.behavior = puf_time_view(base->behavior, start_t, T);
         view.targets = puf_time_view(base->targets, start_t, T);
@@ -472,6 +485,7 @@ void RolloutTrainLength(RolloutBuf* data, int time) {
     }
     data->actions.shape[1] = data->teacher.shape[1] = time;
     data->behavior.shape[1] = data->targets.shape[1] = time;
+    data->group_ids.shape[1] = data->group_adv.shape[1] = time;
 }
 
 // Env batch. Device IO is always PuffeRL.env (EnvBuf).
@@ -495,6 +509,7 @@ struct VecEnv {
     unsigned char* action_mask;
     float* expert_weights;
     float* expert_actions;
+    float* group_ids;
     int* worker_state;
     int shutdown;
     pthread_t* threads;
@@ -512,6 +527,7 @@ struct EnvBuf {
     Byte action_mask; // (total_agents, mask_size); always allocated
     Float expert_weights; // (total_agents,) NaN for free rows
     Float expert_actions; // (total_agents, num_atns)
+    Float group_ids;      // (total_agents,) 0 for normal rows
 };
 
 // Owned runnable policy instance. policies[0] is trainable; policies[i>0] are
@@ -609,6 +625,7 @@ typedef struct PuffeRL {
     Replay replay;
     float* current_gamma;
     float* klpo_counts;
+    GrpoSlot* grpo_ht;
     long klpo_episodes, klpo_decisions;
     int* klpo_ends[2];  // Pinned physical-row endpoints, owned by the rollout slot.
     int* klpo_device_ends;
@@ -957,6 +974,11 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
     cast_rew_term<<<grid_size(block_size), BLOCK_SIZE, 0, stream>>>(
         rew_dst.data, env->rewards.data + start,
         term_dst.data, env->terminals.data + start, block_size);
+    if (hypers->grpo) {
+        Float gid_dst = puf_slice(rollouts.group_ids, t, start, block_size);
+        cudaMemcpyAsync(gid_dst.data, env->group_ids.data + start,
+            block_size * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+    }
 
     // Mask always allocated (env-written or synthetic all-ones). Continuous ignores it in sample.
     int mask_size = rollouts.action_mask.shape[2];
@@ -1208,8 +1230,11 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
         cudaHostAllocPortable);
     cudaHostAlloc((void**)&vec->expert_actions, total_agents * NUM_ATNS * sizeof(float),
         cudaHostAllocPortable);
+    cudaHostAlloc((void**)&vec->group_ids, total_agents * sizeof(float),
+        cudaHostAllocPortable);
     memset(vec->expert_weights, 0xff, total_agents * sizeof(float));
     memset(vec->expert_actions, 0, total_agents * NUM_ATNS * sizeof(float));
+    memset(vec->group_ids, 0, total_agents * sizeof(float));
 
     float frozen_pct = dict_get(vk, "hist_policy_percent");
     for (int buf = 0; buf < num_buffers; buf++) {
@@ -1262,6 +1287,7 @@ static void env_setup(PuffeRL* p, VecEnv* vec, Dict* vk, Dict* ek) {
                 a->action_mask = vec->action_mask + (size_t)phys * vec->mask_size;
                 a->expert_weight = vec->expert_weights + phys;
                 a->expert_actions = vec->expert_actions + (size_t)phys * NUM_ATNS;
+                a->group_id = vec->group_ids + phys;
             }
             eptr->tag = tag;
             eptr->boundary_reached = 0;
@@ -1290,6 +1316,10 @@ static void cpu_upload(PuffeRL* p, int start, int n, cudaStream_t stream) {
     cudaMemcpyAsync(e->expert_actions.data + (size_t)start * NUM_ATNS,
         v->expert_actions + (size_t)start * NUM_ATNS,
         n * NUM_ATNS * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (p->hypers.grpo) {
+        cudaMemcpyAsync(e->group_ids.data + start, v->group_ids + start,
+            n * sizeof(float), cudaMemcpyHostToDevice, stream);
+    }
 }
 
 // CPU worker handshake. Atomic on worker_state[]; calloc leaves BUF_STARTING.
@@ -1811,12 +1841,30 @@ static void prepare_rollout(PuffeRL* pufferl, RolloutBuf src, int slot,
         transpose_102<<<grid_size(T * B * mask_c), BLOCK_SIZE, 0, stream>>>(
             rollouts->behavior.data, src.behavior.data, T, B, mask_c, buffer_rows, learner_rows);
     }
+    if (hypers->grpo) {
+        transpose_102<<<grid_size(T * B), BLOCK_SIZE, 0, stream>>>(
+            rollouts->group_ids.data, src.group_ids.data, T, B, 1, buffer_rows, learner_rows);
+    }
 
     if (hypers->reward_scale != 1 || hypers->reward_clip > 0) {
         transform_rewards_kernel<<<grid_size(
             numel(rollouts->rewards.shape)), BLOCK_SIZE, 0, stream>>>(
             rollouts->rewards.data, hypers->reward_scale, hypers->reward_clip,
             numel(rollouts->rewards.shape));
+    }
+
+    if (hypers->grpo) {
+        int n_rows = (int)rollouts->observations.shape[0];
+        cudaMemsetAsync(pufferl->grpo_ht, 0, GRPO_HT_SIZE * sizeof(GrpoSlot), stream);
+        grpo_collect_kernel<<<grid_size(n_rows), BLOCK_SIZE, 0, stream>>>(
+            rollouts->group_ids.data, rollouts->rewards.data,
+            rollouts->terminals.data, rollouts->expert.data,
+            pufferl->grpo_ht, hypers->gamma, n_rows, T, pufferl->current_gamma);
+        grpo_assign_kernel<<<grid_size(n_rows), BLOCK_SIZE, 0, stream>>>(
+            rollouts->group_ids.data, rollouts->rewards.data,
+            rollouts->terminals.data, rollouts->expert.data,
+            pufferl->grpo_ht, rollouts->group_adv.data,
+            hypers->gamma, n_rows, T, pufferl->current_gamma);
     }
 
     if (hypers->reset_every_horizon || src.initial_states.data == NULL) {
@@ -1855,7 +1903,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         puff_advantage<<<grid_size(n_rows), BLOCK_SIZE, 0, stream>>>(
             rollouts->values.data, rollouts->rewards.data, rollouts->terminals.data,
             NULL, replay->advantages.data, replay->returns.data,
-            hypers->gamma, hypers->gae_lambda, 1, 1, n_rows, T, pufferl->current_gamma);
+            hypers->gamma, hypers->gae_lambda, 1, 1, n_rows, T, pufferl->current_gamma,
+            hypers->grpo ? rollouts->group_adv.data : NULL);
         ReplayWeights<<<grid_size(n_rows), BLOCK_SIZE, 0, stream>>>(
             replay->advantages.data, replay->probabilities.data, n_rows, T, hypers->prio_alpha);
         ReplayCDF<<<1, 1, 0, stream>>>(replay->probabilities.data, replay->cdf.data, n_rows);
@@ -1886,6 +1935,9 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
         graph.mb_values = slice_rows(selected.values, dest_off, Nmb);
         graph.mb_action_mask = slice_rows(selected.action_mask, dest_off, Nmb);
         graph.mb_expert = slice_rows(selected.expert, dest_off, Nmb);
+        if (hypers->grpo) {
+            graph.mb_group_adv = slice_rows(selected.group_adv, dest_off, Nmb);
+        }
         if (pufferl->teaching) {
             graph.mb_teacher = slice_rows(selected.teacher, dest_off, Nmb);
         }
@@ -1919,7 +1971,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
                 hypers->vtrace ? graph.mb_imp.data : NULL,
                 graph.mb_advantages.data, graph.mb_gae_v.data,
                 hypers->gamma, hypers->gae_lambda,
-                hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb, pufferl->current_gamma);
+                hypers->vtrace_rho_clip, hypers->vtrace_c_clip, Nmb, Tmb, pufferl->current_gamma,
+                hypers->grpo ? graph.mb_group_adv.data : NULL);
             graph.mb_returns = graph.mb_gae_v;
 
             ppo_loss_fwd_bwd(dec, p_logstd, graph,
@@ -2450,6 +2503,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .norm_adv = puf_ini_get(ini, "train", "norm_adv") != 0,
         .spo = puf_ini_get(ini, "train", "spo") != 0,
         .dealias_time = puf_ini_get(ini, "train", "dealias_time") != 0,
+        .grpo = puf_ini_get(ini, "train", "grpo") != 0,
         .aim_on_combat = puf_ini_get(ini, "policy", "aim_on_combat") != 0,
         .teacher_weight = (float)puf_ini_get(ini, "train", "teacher_weight"),
         .teacher_steps = (long)puf_ini_get(ini, "train", "teacher_steps"),
@@ -2578,6 +2632,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .action_mask = {.shape = {total_agents, act_n}},
         .expert_weights = {.shape = {total_agents}},
         .expert_actions = {.shape = {total_agents, NUM_ATNS}},
+        .group_ids = {.shape = {total_agents}},
     };
     EnvBuf* env = &pufferl->env;
     size_t mask_bytes = total_agents * act_n * sizeof(unsigned char);
@@ -2594,8 +2649,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     // GPU envs write no expert rows; all-ones bytes leave every row free.
     cudaMalloc((void**)&env->expert_weights.data, total_agents * sizeof(float));
     cudaMalloc((void**)&env->expert_actions.data, total_agents * NUM_ATNS * sizeof(float));
+    cudaMalloc((void**)&env->group_ids.data, total_agents * sizeof(float));
     cudaMemset(env->expert_weights.data, 0xff, total_agents * sizeof(float));
     cudaMemset(env->expert_actions.data, 0, total_agents * NUM_ATNS * sizeof(float));
+    cudaMemset(env->group_ids.data, 0, total_agents * sizeof(float));
 
     env_setup(pufferl, vec, &vec_kwargs, env_kwargs);
     pufferl->vec = vec;
@@ -2731,7 +2788,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         exit(1);
     }
     register_rollout_buffers(&pufferl->rollouts, acts, rollout_horizon, total_agents,
-        input_size, num_action_heads, act_n, hypers.klpo, pufferl->teaching);
+        input_size, num_action_heads, act_n, hypers.klpo, pufferl->teaching, hypers.grpo);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
     if (!hypers.reset_every_horizon) {
         pufferl->rollouts.initial_states = {
@@ -2740,7 +2797,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
     register_rollout_buffers(&pufferl->train_rollouts, acts, learner_agents, horizon,
-        input_size, num_action_heads, act_n, hypers.klpo, pufferl->teaching);
+        input_size, num_action_heads, act_n, hypers.klpo, pufferl->teaching, hypers.grpo);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, value_cols(hypers.value_head), is_continuous);
     pufferl->train_state = {.shape = {state_layers, learner_agents, hidden_size}};
@@ -2748,7 +2805,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     if (hypers.prioritized_replay) {
         RegisterReplay(&pufferl->replay, acts, learner_agents, minibatch_segments,
             horizon, input_size, num_action_heads, act_n, state_layers, hidden_size, hypers.klpo,
-            pufferl->teaching);
+            pufferl->teaching, hypers.grpo);
     }
 
     cudaMalloc((void**)&pufferl->rng_offset, (num_buffers + 1) * sizeof(long));
@@ -2756,6 +2813,9 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     cudaMalloc((void**)&pufferl->act_sizes, num_action_heads * sizeof(int));
     cudaMalloc((void**)&pufferl->losses, NUM_LOSSES * sizeof(float));
     cudaMalloc((void**)&pufferl->current_gamma, sizeof(float));
+    if (hypers.grpo) {
+        cudaMalloc((void**)&pufferl->grpo_ht, GRPO_HT_SIZE * sizeof(GrpoSlot));
+    }
     if (hypers.klpo) {
         cudaMalloc((void**)&pufferl->klpo_counts, 2 * sizeof(float));
         cudaMalloc((void**)&pufferl->klpo_device_ends, total_agents * sizeof(int));
