@@ -53,6 +53,7 @@ struct Decoder {
     reg_rollout_fn reg_rollout;
     create_weights_fn create_weights;
     int hidden_dim, output_dim;
+    int base_output_dim, cond_cols;
     int value_cols;  // 1 for a scalar value, else the value bin count
     bool continuous;
     size_t activation_size;
@@ -63,7 +64,7 @@ struct Decoder {
 
 struct DecoderWeights {
     Prec weight, logstd;
-    int hidden_dim, output_dim, value_cols;
+    int hidden_dim, output_dim, base_output_dim, cond_cols, value_cols;
     bool continuous;
 };
 
@@ -738,6 +739,22 @@ void decoder_init_weights(void* w, ulong* seed, cudaStream_t stream) {
         .shape = {dw->output_dim + dw->value_cols, dw->hidden_dim},
     };
     puf_kaiming_init(&wt, 1.0f, (*seed)++, stream);
+    if (dw->cond_cols > 0) {
+        cudaMemsetAsync(
+            dw->weight.data + (long)dw->base_output_dim * dw->hidden_dim,
+            0, (size_t)dw->cond_cols * dw->hidden_dim * sizeof(precision_t), stream);
+    }
+}
+
+Prec decoder_plain_gap(void* w) {
+    DecoderWeights* dw = (DecoderWeights*)w;
+    if (dw->cond_cols <= 0) {
+        return Prec{};
+    }
+    return {
+        .data = dw->weight.data + (long)dw->base_output_dim * dw->hidden_dim,
+        .shape = {dw->cond_cols, dw->hidden_dim},
+    };
 }
 
 void decoder_reg_params(void* w, Allocator* alloc) {
@@ -785,6 +802,8 @@ void* decoder_create_weights(void* self) {
     DecoderWeights* dw = (DecoderWeights*)calloc(1, sizeof(DecoderWeights));
     dw->hidden_dim = d->hidden_dim;
     dw->output_dim = d->output_dim;
+    dw->base_output_dim = d->base_output_dim > 0 ? d->base_output_dim : d->output_dim;
+    dw->cond_cols = d->cond_cols;
     dw->value_cols = d->value_cols;
     dw->continuous = d->continuous;
     return dw;
@@ -1211,6 +1230,7 @@ Weights weights_create(Arch* p, Allocator* params) {
 struct ArchConfig {
     int input_size, hidden_size, num_layers, output_size, value_cols, horizon;
     bool continuous, layer_norm;
+    int cond_cols;
 };
 
 // Build an Arch (ops + dims) for this env. Encoder/decoder algorithms are
@@ -1239,9 +1259,12 @@ Arch build_arch(ArchConfig config) {
         .create_weights = decoder_create_weights,
         .hidden_dim = config.hidden_size,
         .output_dim = config.output_size,
+        .base_output_dim = config.output_size - config.cond_cols,
+        .cond_cols = config.cond_cols,
         .value_cols = config.value_cols,
         .continuous = config.continuous,
         .activation_size = sizeof(DecoderActivations),
+        .plain_gap = config.cond_cols > 0 ? decoder_plain_gap : NULL,
     };
     create_custom_decoder(&decoder);
     Network network = {
@@ -2135,6 +2158,7 @@ struct PPOKernelArgs {
     bool is_continuous;
     bool spo;
     bool dealias_time;
+    bool aim_on_combat;
 };
 
 // Channels of the per-block advantage partials: free-row count, sum, sum of squares.
@@ -2239,7 +2263,8 @@ __global__ void cache_imp_and_v(
         float* __restrict__ logps,
         float* __restrict__ new_lp_out,
         ValueHead value_head,
-        bool dealias_time = false) {
+        bool dealias_time = false,
+        bool aim_on_combat = false) {
     int NT = (int)dec_out.shape[0] * (int)dec_out.shape[1];
     int fused_cols = (int)dec_out.shape[2];
     int A_total = fused_cols - value_cols(value_head);
@@ -2265,7 +2290,7 @@ __global__ void cache_imp_and_v(
     } else {
 #ifdef PUF_CONDITIONAL_GROUPS
         new_lp = ConditionalLogProb(logits + logits_base,
-            actions + idx * NUM_ATNS, logps + at_base, dealias_time);
+            actions + idx * NUM_ATNS, logps + at_base, dealias_time, aim_on_combat);
 #else
 #ifdef PUFFER_NETHACK
         int verb = (int)actions[idx * NUM_ATNS];
@@ -2310,7 +2335,7 @@ Prec arch_forward_train(Arch* p, Weights& w,
         Prec state, Prec terminals, int agent_off,
         TrainGraph& g, Prec logstd, int* act_sizes,
         float* logps, float* new_lp, ValueHead value_head,
-        bool dealias_time, cudaStream_t stream) {
+        bool dealias_time, bool aim_on_combat, cudaStream_t stream) {
     int B = x.shape[0], TT = x.shape[1];
     Prec h = p->encoder.forward(w.encoder,
         activations.encoder, *puf_squeeze(&x, 0), stream);
@@ -2322,7 +2347,7 @@ Prec arch_forward_train(Arch* p, Weights& w,
     cache_imp_and_v<<<grid_size(B * TT), BLOCK_SIZE, 0, stream>>>(
         dec, g.mb_actions.data, g.mb_logprobs.data, g.mb_action_mask.data,
         g.mb_expert.data, logstd, act_sizes, g.mb_imp.data, g.mb_gae_v.data,
-        logps, new_lp, value_head, dealias_time);
+        logps, new_lp, value_head, dealias_time, aim_on_combat);
     return dec;
 }
 
@@ -2454,11 +2479,12 @@ __global__ void ppo_loss_compute(
         } else {
 #ifdef PUF_CONDITIONAL_GROUPS
             if (teacher) {
-                teacher_nll = -ConditionalScore(a.grad_logits + at_base, teacher, a.dealias_time);
+                teacher_nll = -ConditionalScore(a.grad_logits + at_base, teacher,
+                    a.dealias_time, a.aim_on_combat);
             }
             total_entropy = ConditionalGradient(a.grad_logits + at_base,
                 g.actions + nt * a.num_atns, d_new_logp, teacher, d_teacher, d_entropy_term,
-                a.dealias_time);
+                a.dealias_time, a.aim_on_combat);
 #else
 #ifdef PUFFER_NETHACK
             int verb = (int)g.actions[nt * a.num_atns];
@@ -2608,7 +2634,8 @@ void ppo_loss_fwd_bwd(
         int* act_sizes, float* losses_acc,
         float clip_coef, float vf_clip_coef, float vf_coef, const float* ent_coef,
         const float* teacher_coef, PPOBufs& bufs, ValueHead value_head, bool is_continuous,
-        bool norm_adv, cudaStream_t stream, bool spo = false, bool dealias_time = false) {
+        bool norm_adv, cudaStream_t stream, bool spo = false, bool dealias_time = false,
+        bool aim_on_combat = false) {
     int N = dec_out.shape[0], T = dec_out.shape[1], fused_cols = dec_out.shape[2];
     int A_total = fused_cols - value_cols(value_head);  // value columns follow the logits
     int total = N * T;
@@ -2656,6 +2683,7 @@ void ppo_loss_fwd_bwd(
         .is_continuous = is_continuous,
         .spo = spo,
         .dealias_time = dealias_time,
+        .aim_on_combat = aim_on_combat,
     };
     ppo_loss_compute<<<ppo_grid, PPO_THREADS, 0, stream>>>(
             bufs.ppo_partials.data, args, graph_args);

@@ -330,6 +330,7 @@ typedef struct {
     bool norm_adv;
     bool spo;
     bool dealias_time;
+    bool aim_on_combat;
     float teacher_weight;
     long teacher_steps;
     float gamma;
@@ -684,7 +685,8 @@ __global__ void sample_logits(
         precision_t* action_mask,  // (B, A_total); always allocated
         int mask_stride,
         ValueHead value_head,
-        bool dealias_time = false) {
+        bool dealias_time = false,
+        bool aim_on_combat = false) {
     int B = dec_out.shape[0];
     int fused_cols = dec_out.shape[1];
     int num_atns = NUM_ATNS;
@@ -721,7 +723,7 @@ __global__ void sample_logits(
     } else {
 #ifdef PUF_CONDITIONAL_GROUPS
         total_log_prob = ConditionalSample(logits + logits_base,
-            actions + idx * num_atns, &state, dealias_time);
+            actions + idx * num_atns, &state, dealias_time, aim_on_combat);
         for (int h = 0; h < num_atns; ++h) {
             env_actions[idx * num_atns + h] = actions[idx * num_atns + h];
         }
@@ -918,7 +920,7 @@ static void teacher_sample(PuffeRL* pufferl, int buf, int t, int sub, int n,
         dec, Prec{}, pufferl->act_sizes, actions.data, actions.data,
         scratch, scratch + n, pufferl->rng_states[buf],
         mask.data, (int)rollouts.action_mask.shape[2], teacher->value_head,
-        pufferl->hypers.dealias_time);
+        pufferl->hypers.dealias_time, pufferl->hypers.aim_on_combat);
 }
 
 static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
@@ -1018,7 +1020,7 @@ static void pufferl_forward_step(PuffeRL* pufferl, int buf, int t,
             lp_b.data, val_b.data,
             pufferl->rng_states[buf] + off,
             mask_b.data, mask_stride, pol->value_head,
-            hypers->dealias_time);
+            hypers->dealias_time, hypers->aim_on_combat);
         if (!pol->frozen) {
             Prec expert_b = puf_slice(rollouts.expert, t, sub, n);
             apply_expert<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(expert_b.data,
@@ -1898,7 +1900,7 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
             graph.mb_terminals, dest_off, graph, p_logstd,
             pufferl->act_sizes, pufferl->ppo_bufs.grad_logits.data,
             pufferl->ppo_bufs.new_logprobs.data, hypers->value_head,
-            hypers->dealias_time, stream);
+            hypers->dealias_time, hypers->aim_on_combat, stream);
         if (hypers->klpo) {
 #ifdef PUF_CONDITIONAL_GROUPS
             int blocks = grid_size(Nmb * Tmb);
@@ -1925,7 +1927,8 @@ static void train_epoch_gpu(PuffeRL* pufferl, RolloutBuf src, int slot,
                 hypers->clip_coef, hypers->vf_clip_coef, hypers->vf_coef,
                 pufferl->ppo_bufs.ent_coef, pufferl->ppo_bufs.teacher_coef,
                 pufferl->ppo_bufs, hypers->value_head, pufferl->is_continuous,
-                hypers->norm_adv, stream, hypers->spo, hypers->dealias_time);
+                hypers->norm_adv, stream, hypers->spo, hypers->dealias_time,
+                hypers->aim_on_combat);
         }
 
         Float grad_logits = pufferl->ppo_bufs.grad_logits;
@@ -2417,6 +2420,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .norm_adv = puf_ini_get(ini, "train", "norm_adv") != 0,
         .spo = puf_ini_get(ini, "train", "spo") != 0,
         .dealias_time = puf_ini_get(ini, "train", "dealias_time") != 0,
+        .aim_on_combat = puf_ini_get(ini, "policy", "aim_on_combat") != 0,
         .teacher_weight = (float)puf_ini_get(ini, "train", "teacher_weight"),
         .teacher_steps = (long)puf_ini_get(ini, "train", "teacher_steps"),
         .gamma = puf_ini_get(ini, "train", "gamma"),
@@ -2522,7 +2526,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         act_n += act_sizes[i];
     }
 #ifdef PUF_CONDITIONAL_GROUPS
-    act_n = ConditionalWidth();
+    if (hypers.aim_on_combat) {
+        assert(!hypers.klpo && "policy.aim_on_combat is not supported with klpo");
+    }
+    act_n = ConditionalWidth(hypers.aim_on_combat);
 #endif
     assert(!(n_cont > 0 && n_disc > 0)
         && "mixed continuous/discrete action spaces not supported");
@@ -2616,10 +2623,17 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         && "num_policies > 1 requires hist_policy_hidden_size and hist_policy_num_layers > 0");
     pufferl->policies = (Policy*)calloc(1, pufferl->num_policies * sizeof(Policy));
 
+    int cond_cols = 0;
+#ifdef PUF_CONDITIONAL_GROUPS
+    if (hypers.aim_on_combat) {
+        cond_cols = ConditionalAimDeltaWidth();
+    }
+#endif
     ArchConfig arch_config = {
         .input_size = input_size, .output_size = decoder_output_size,
         .value_cols = value_cols(hypers.value_head), .horizon = hypers.horizon,
         .continuous = is_continuous, .layer_norm = hypers.layer_norm,
+        .cond_cols = cond_cols,
     };
     for (int b = 0; b < pufferl->num_policies; b++) {
         Policy* pol = &pufferl->policies[b];
