@@ -2230,9 +2230,10 @@ void puf_save_weights(PuffeRL* p, const char* path) {
     free(buf);
 }
 
-// Load a save into fp32 master weights and cast them to params. A save that
-// lacks the gap block, a view into params, loads with the block zeroed.
-void puf_load_weights_into(Float dst, Prec params, Prec gap,
+// Load a save into fp32 master weights and cast them to params. Up to two
+// non-overlapping optional parameter blocks (gap1 before gap2, e.g. conditional
+// aim deltas and env action parts) may be absent from the save and zero-filled.
+void puf_load_weights_into(Float dst, Prec params, Prec gap1, Prec gap2,
         cudaStream_t stream, const char* path) {
     int64_t count = numel(dst.shape);
     FILE* fp = fopen(path, "rb");
@@ -2240,18 +2241,38 @@ void puf_load_weights_into(Float dst, Prec params, Prec gap,
     fseek(fp, 0, SEEK_END);
     int64_t floats = ftell(fp) / (int64_t)sizeof(float);
     rewind(fp);
-    int64_t gap_count = gap.data ? numel(gap.shape) : 0;
-    int64_t gap_start = gap.data ? gap.data - params.data : count;
-    // A longer file holds a larger policy; loading its prefix would run garbage.
-    bool plain = gap_count > 0 && floats == count - gap_count;
-    assert((floats == count || plain) && "weights file does not match the policy shape");
-    float* buf = (float*)calloc(count, sizeof(float));
-    int64_t head = plain ? gap_start : count;
-    int64_t nread = fread(buf, sizeof(float), head, fp);
-    if (plain) {
-        int64_t tail = gap_start + gap_count;
-        nread += fread(buf + tail, sizeof(float), count - tail, fp);
+    int64_t g1_count = gap1.data ? numel(gap1.shape) : 0;
+    int64_t g1_start = gap1.data ? gap1.data - params.data : count;
+    int64_t g2_count = gap2.data ? numel(gap2.shape) : 0;
+    int64_t g2_start = gap2.data ? gap2.data - params.data : count;
+    bool skip1 = false, skip2 = false;
+    if (floats == count) {
+        // exact match
+    } else if (g1_count > 0 && floats == count - g1_count) {
+        skip1 = true;
+    } else if (g2_count > 0 && floats == count - g2_count) {
+        skip2 = true;
+    } else if (g1_count > 0 && g2_count > 0 && floats == count - g1_count - g2_count) {
+        assert(g1_start + g1_count <= g2_start && "plain gaps must be ordered and disjoint");
+        skip1 = true;
+        skip2 = true;
+    } else {
+        fprintf(stderr, "puf_load_weights_into: %s has %lld floats, policy expects %lld "
+            "(gap1=%lld, gap2=%lld)\n", path, (long long)floats, (long long)count,
+            (long long)g1_count, (long long)g2_count);
+        assert(false && "weights file does not match the policy shape");
     }
+    float* buf = (float*)calloc(count, sizeof(float));
+    int64_t pos = 0, nread = 0;
+    if (skip1) {
+        nread += fread(buf + pos, sizeof(float), g1_start - pos, fp);
+        pos = g1_start + g1_count;
+    }
+    if (skip2) {
+        nread += fread(buf + pos, sizeof(float), g2_start - pos, fp);
+        pos = g2_start + g2_count;
+    }
+    nread += fread(buf + pos, sizeof(float), count - pos, fp);
     bool exact = nread == floats && fgetc(fp) == EOF;
     fclose(fp);
     assert(exact && "weights file does not match the policy shape");
@@ -2263,17 +2284,26 @@ void puf_load_weights_into(Float dst, Prec params, Prec gap,
     }
 }
 
-// The decoder parameters a save of the linear decoder lacks, or an empty view.
+// The conditional aim-delta block a plain save lacks, or an empty view.
+static Prec policy_cond_gap(Policy* pol) {
+    return decoder_plain_gap(pol->weights.decoder);
+}
+
+// The custom decoder parameters (e.g. env action parts) a plain save lacks.
 static Prec policy_plain_gap(Policy* pol) {
     Decoder* decoder = &pol->arch.decoder;
-    return decoder->plain_gap ? decoder->plain_gap(pol->weights.decoder) : Prec{};
+    if (!decoder->plain_gap || decoder->plain_gap == decoder_plain_gap) {
+        return Prec{};
+    }
+    return decoder->plain_gap(pol->weights.decoder);
 }
 
 // Load weights into policies[i] (full index; 0 = trainable, i>0 = frozen).
 void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     assert(i >= 0 && i < pufferl->num_policies);
     Policy* pol = &pufferl->policies[i];
-    puf_load_weights_into(pol->master_weights, pol->param, policy_plain_gap(pol),
+    puf_load_weights_into(pol->master_weights, pol->param,
+        policy_cond_gap(pol), policy_plain_gap(pol),
         pufferl->default_stream, path);
     for (int buffer = 0; buffer < pufferl->vec->buffers; ++buffer) {
         Prec* state = &pol->buffer_states[buffer];
@@ -2788,7 +2818,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         master_weights_setup(&teacher->master_weights, &teacher->param,
             false, pufferl->default_stream);
         puf_load_weights_into(teacher->master_weights, teacher->param,
-            policy_plain_gap(teacher), pufferl->default_stream, teacher_path);
+            policy_cond_gap(teacher), policy_plain_gap(teacher),
+            pufferl->default_stream, teacher_path);
         for (int i = 0; i < num_buffers; i++) {
             Prec* state = &teacher->buffer_states[i];
             cudaMemset(state->data, 0, numel(state->shape) * sizeof(precision_t));
