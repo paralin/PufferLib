@@ -2373,7 +2373,7 @@ void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     Policy* pol = &pufferl->policies[i];
     puf_load_weights_into(pol->master_weights, pol->param,
         policy_cond_gap(pol), policy_plain_gap(pol),
-        pol->arch.network.hidden_size, OBS_SIZE,
+        pol->arch.network.hidden, OBS_SIZE,
         pufferl->default_stream, path);
     for (int buffer = 0; buffer < pufferl->vec->buffers; ++buffer) {
         Prec* state = &pol->buffer_states[buffer];
@@ -2896,7 +2896,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
             false, pufferl->default_stream);
         puf_load_weights_into(teacher->master_weights, teacher->param,
             policy_cond_gap(teacher), policy_plain_gap(teacher),
-            teacher->arch.network.hidden_size, OBS_SIZE,
+            teacher->arch.network.hidden, OBS_SIZE,
             pufferl->default_stream, teacher_path);
         for (int i = 0; i < num_buffers; i++) {
             Prec* state = &teacher->buffer_states[i];
