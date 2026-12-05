@@ -3408,6 +3408,7 @@ typedef struct {
     double elo;
     double wins;
     double games;
+    double weight;
 } LeagueMember;
 
 // The self-play league. Opponent slot s plays policies[s + 1]. Slot 0 holds
@@ -3425,6 +3426,7 @@ typedef struct {
     int num_slots;
     bool shortfall;
     bool even;
+    bool nash;
     // pfsp_mix in (0, 1] blends the (1 - p)^2 and p(1 - p) weights; 0 disables.
     double pfsp_mix;
     // slot_member[s] indexes members, or is -1 before the first load.
@@ -3470,7 +3472,7 @@ static int league_join(League* league, const char* path, double elo) {
     }
 
     LeagueMember* member = &league->members[league->size];
-    *member = (LeagueMember){.elo = elo};
+    *member = (LeagueMember){.elo = elo, .weight = 1.0};
     snprintf(member->path, sizeof(member->path), "%s", path);
     return league->size++;
 }
@@ -3498,6 +3500,9 @@ static void league_read_anchors(League* league, const char* file) {
 // that even alone would starve.
 static double league_weight(const League* league, int index, double rating) {
     const LeagueMember* member = &league->members[index];
+    if (league->nash) {
+        return member->weight > 0 ? member->weight : 1.0;
+    }
     double p = league_win_rate(member);
     if (league->pfsp_mix > 0) {
         return league->pfsp_mix * (1 - p) * (1 - p) + (1 - league->pfsp_mix) * p * (1 - p);
@@ -3545,6 +3550,22 @@ static void league_credit(League* league, Dict* log, long step) {
         LeagueMember* member = &league->members[league->slot_member[s]];
         member->games += matches->value * n;
         member->wins += wins->value * n;
+    }
+    if (league->nash && league->size > 0) {
+        double total = 0;
+        for (int i = 0; i < league->size; i++) {
+            double p = league_win_rate(&league->members[i]);
+            double w = league->members[i].weight > 0 ? league->members[i].weight : 1.0;
+            w *= exp(0.25 * (1.0 - 2.0 * p));
+            league->members[i].weight = w;
+            total += w;
+        }
+        if (total > 0) {
+            for (int i = 0; i < league->size; i++) {
+                double norm = league->members[i].weight * league->size / total;
+                league->members[i].weight = 0.95 * norm + 0.05;
+            }
+        }
     }
 }
 
@@ -4179,12 +4200,13 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         league.redraw_steps = puf_ini_get(ini, "selfplay", "opp_timeout_steps");
         league.shortfall = puf_ini_get(ini, "selfplay", "shortfall") != 0;
         league.even = puf_ini_get(ini, "selfplay", "even") != 0;
+        league.nash = puf_ini_get(ini, "selfplay", "nash") != 0;
         league.pfsp_mix = puf_ini_get(ini, "selfplay", "pfsp_mix");
         assert(!(league.shortfall && league.even)
             && "selfplay.shortfall and selfplay.even are exclusive");
         assert(league.pfsp_mix >= 0 && league.pfsp_mix <= 1
             && "selfplay.pfsp_mix must lie in [0, 1]");
-        assert(!(league.pfsp_mix > 0 && (league.shortfall || league.even))
+        assert(!(league.pfsp_mix > 0 && !league.nash && (league.shortfall || league.even))
             && "selfplay.pfsp_mix excludes selfplay.shortfall and selfplay.even");
         league.rng = puf_ini_get(ini, "selfplay", "seed") + pufferl->hypers.rank;
         league.credit_step = pufferl->global_step * pufferl->hypers.world_size;
