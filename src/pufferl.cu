@@ -2285,9 +2285,10 @@ void puf_save_weights(PuffeRL* p, const char* path) {
 
 // Load a save into fp32 master weights and cast them to params. Up to two
 // non-overlapping optional parameter blocks (gap1 before gap2, e.g. conditional
-// aim deltas and env action parts) may be absent from the save and zero-filled.
+// aim deltas and env action parts) may be absent from the save and zero-filled,
+// and a narrower encoder (src_cols < enc_cols) is zero-padded per row.
 void puf_load_weights_into(Float dst, Prec params, Prec gap1, Prec gap2,
-        cudaStream_t stream, const char* path) {
+        int enc_rows, int enc_cols, cudaStream_t stream, const char* path) {
     int64_t count = numel(dst.shape);
     FILE* fp = fopen(path, "rb");
     assert(fp && "failed to open weights for reading");
@@ -2298,25 +2299,40 @@ void puf_load_weights_into(Float dst, Prec params, Prec gap1, Prec gap2,
     int64_t g1_start = gap1.data ? gap1.data - params.data : count;
     int64_t g2_count = gap2.data ? numel(gap2.shape) : 0;
     int64_t g2_start = gap2.data ? gap2.data - params.data : count;
-    bool skip1 = false, skip2 = false;
-    if (floats == count) {
-        // exact match
-    } else if (g1_count > 0 && floats == count - g1_count) {
-        skip1 = true;
-    } else if (g2_count > 0 && floats == count - g2_count) {
-        skip2 = true;
-    } else if (g1_count > 0 && g2_count > 0 && floats == count - g1_count - g2_count) {
-        assert(g1_start + g1_count <= g2_start && "plain gaps must be ordered and disjoint");
-        skip1 = true;
-        skip2 = true;
-    } else {
+    bool skip1 = false, skip2 = false, matched = false;
+    int src_cols = enc_cols;
+    // Prefer exact input width first across all gap combinations, then narrower encoder.
+    for (int pass = 0; pass < 2 && !matched; ++pass) {
+        for (int m = 0; m < 4 && !matched; ++m) {
+            bool s1 = (m & 1) != 0, s2 = (m & 2) != 0;
+            if ((s1 && g1_count == 0) || (s2 && g2_count == 0)) continue;
+            if (s1 && s2 && g1_start + g1_count > g2_start) continue;
+            int64_t gap_total = (s1 ? g1_count : 0) + (s2 ? g2_count : 0);
+            int64_t diff = (count - gap_total) - floats;
+            if (pass == 0 && diff == 0) {
+                skip1 = s1; skip2 = s2; src_cols = enc_cols; matched = true;
+            } else if (pass == 1 && enc_rows > 0 && diff > 0
+                    && diff % enc_rows == 0 && diff / enc_rows < enc_cols) {
+                skip1 = s1; skip2 = s2;
+                src_cols = enc_cols - (int)(diff / enc_rows);
+                matched = true;
+            }
+        }
+    }
+    if (!matched) {
         fprintf(stderr, "puf_load_weights_into: %s has %lld floats, policy expects %lld "
-            "(gap1=%lld, gap2=%lld)\n", path, (long long)floats, (long long)count,
-            (long long)g1_count, (long long)g2_count);
+            "(gap1=%lld, gap2=%lld, enc=%dx%d)\n", path, (long long)floats, (long long)count,
+            (long long)g1_count, (long long)g2_count, enc_rows, enc_cols);
         assert(false && "weights file does not match the policy shape");
     }
     float* buf = (float*)calloc(count, sizeof(float));
     int64_t pos = 0, nread = 0;
+    if (src_cols < enc_cols) {
+        for (int r = 0; r < enc_rows; ++r) {
+            nread += fread(buf + (int64_t)r * enc_cols, sizeof(float), src_cols, fp);
+        }
+        pos = (int64_t)enc_rows * enc_cols;
+    }
     if (skip1) {
         nread += fread(buf + pos, sizeof(float), g1_start - pos, fp);
         pos = g1_start + g1_count;
@@ -2357,6 +2373,7 @@ void pufferl_load_policy(PuffeRL* pufferl, int i, const char* path) {
     Policy* pol = &pufferl->policies[i];
     puf_load_weights_into(pol->master_weights, pol->param,
         policy_cond_gap(pol), policy_plain_gap(pol),
+        pol->arch.network.hidden_size, OBS_SIZE,
         pufferl->default_stream, path);
     for (int buffer = 0; buffer < pufferl->vec->buffers; ++buffer) {
         Prec* state = &pol->buffer_states[buffer];
@@ -2879,6 +2896,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
             false, pufferl->default_stream);
         puf_load_weights_into(teacher->master_weights, teacher->param,
             policy_cond_gap(teacher), policy_plain_gap(teacher),
+            teacher->arch.network.hidden_size, OBS_SIZE,
             pufferl->default_stream, teacher_path);
         for (int i = 0; i < num_buffers; i++) {
             Prec* state = &teacher->buffer_states[i];
