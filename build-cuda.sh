@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Linux/CUDA: ./build-cuda.sh cartpole [--cu] [extra nvcc flags...]
+# Linux/CUDA: ./build-cuda.sh cartpole [--cu] [--lib] [extra nvcc flags...]
 # Requires CUDA toolkit (nvcc, cublas, curand, cusolver, nvml), NCCL, and raylib 5.5.
 # Run ./build/cuda/puffer train|eval|match|sweep with the usual CLI options.
+# With --lib, compiles src/pufferl.cu without main() into build/cuda/libpuffer_cuda.a.
 cd "$(dirname "$0")"
-env=${1:?usage: build-cuda.sh ENV [--cu] [extra nvcc flags...]}
+env=${1:?usage: build-cuda.sh ENV [--cu] [--lib] [extra nvcc flags...]}
 shift
 suffix=h
-if [[ ${1:-} == --cu ]]; then suffix=cu; shift; fi
+lib_mode=0
+while [[ ${1:-} == --cu || ${1:-} == --lib ]]; do
+    if [[ $1 == --cu ]]; then suffix=cu; fi
+    if [[ $1 == --lib ]]; then lib_mode=1; fi
+    shift
+done
 
 raylib=${RAYLIB_PATH:-raylib-5.5_linux_amd64}
 build=build/cuda
@@ -53,6 +59,22 @@ fi
 
 env_macro=$(printf '%s' "$env" | tr '[:lower:]-' '[:upper:]_')
 mkdir -p "$build"
+
+if (( lib_mode == 1 )); then
+    "$nvcc" -O2 --threads 0 -arch="$arch" -std=c++17 -dc \
+        -I. -Isrc -I"ocean/$env" -Ivendor -I"$raylib/include" \
+        -I"$cuda_home/include" -I"$cuda_home/include/cccl" "${nccl_iflag[@]}" \
+        -DENV_HEADER=\"ocean/$env/$env.$suffix\" -DENV_NAME="$env" \
+        -DPUFFER_ENV_NAME=\"$env\" -DPUFFER_"$env_macro" \
+        -Xcompiler=-fPIC -Xcompiler=-DPLATFORM_DESKTOP -Xcompiler=-fopenmp "${simd_flags[@]}" \
+        -Xcompiler=-Wno-narrowing -Xcompiler=-Wno-unreachable-code \
+        --diag-suppress=2361 --diag-suppress=111 --diag-suppress=128 \
+        src/pufferl.cu "$@" -o "$build/pufferl.o"
+    ar rcs "$build/libpuffer_cuda.a" "$build/pufferl.o"
+    rm -f "$build/pufferl.o"
+    printf 'Built %s/libpuffer_cuda.a\n' "$build"
+    exit 0
+fi
 
 "$nvcc" -O2 --threads 0 -arch="$arch" -std=c++17 \
     -I. -Isrc -I"ocean/$env" -Ivendor -I"$raylib/include" \
