@@ -1010,7 +1010,10 @@ Prec mingru_backward(void* w, Prec grad, void* activations, cudaStream_t stream)
             int n = numel(scan.scan_h.shape);
             add_kernel<<<grid_size(n), BLOCK_SIZE, 0, stream>>>(
                 a->grad_input_buf.data, scan.scan_h.data, n);
-            grad = a->grad_input_buf;
+            grad = {
+                .data = a->grad_input_buf.data,
+                .shape = {scan.B, scan.T, scan.H},
+            };
         } else {
             puf_mm_tn_async_after(&a->combined_bufs[i], &a->saved_inputs[i],
                 &a->wgrad_scratch[i], stream);
