@@ -27,6 +27,14 @@ typedef struct Agent {
     float* rewards;
     float* terminals;
     unsigned char* action_mask;
+    // An expert row, written with the observation. When expert_weight is
+    // finite, the trainer executes expert_actions in place of its sample and
+    // trains the learner to imitate them with that weight; weight 0 only
+    // advances the recurrent state. NaN marks a free row.
+    float* expert_weight;
+    float* expert_actions;
+    // Positive integer group ID for critic-free RLOO/GRPO bank branches; 0 for normal rows.
+    float* group_id;
     int policy;
 } Agent;
 
@@ -53,6 +61,24 @@ void puf_log(Log* log, Dict* out);
 // assign env->bot_policy.
 #ifndef PUF_HAS_BOT_POLICY
 static inline void puf_set_bot_policy(Env* env, int bot_policy) {
+}
+#endif
+
+// One save of the learner's weights, with the layout and return units needed
+// to run it: values estimate the gamma-discounted sum of rewards times
+// reward_scale. weights is valid only during the call.
+typedef struct PufLearnerSave {
+    const float* weights;
+    long count;
+    int hidden_size, num_layers, layer_norm, value_bins;
+    float value_min, value_max, reward_scale, gamma;
+} PufLearnerSave;
+
+// The trainer reports every save of the learner's weights, starting with its
+// initial weights, from the training thread. Default no-op; envs that plan
+// with the learner's network #define PUF_HAS_LEARNER_SAVES and define it.
+#ifndef PUF_HAS_LEARNER_SAVES
+static inline void puf_learner_saved(const PufLearnerSave* save) {
 }
 #endif
 
