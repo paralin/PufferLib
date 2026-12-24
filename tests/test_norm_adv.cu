@@ -359,6 +359,40 @@ static void test_pfsp_mix() {
     assert(mixed > even);
 }
 
+// Guest slots draw every guest and nothing else; the other slots draw none,
+// and a full league keeps a loaded guest.
+static void test_guest_slots() {
+    LeagueMember members[4] = {};
+    League league = {};
+    league.members = members;
+    league.max_size = 4;
+    league.num_slots = 4;
+    league.guest_slots = 2;
+    league.nash = true;
+    league.rng = 7;
+    for (int s = 0; s < 4; s++) league.slot_member[s] = -1;
+    const char* paths[4] = {"guest-a", "save-a", "guest-b", "save-b"};
+    for (int i = 0; i < 4; i++) league_join(&league, paths[i], NAN, i % 2 == 0);
+
+    for (int s = 0; s < 4; s++) {
+        int drawn[4] = {};
+        for (int k = 0; k < 2000; k++) drawn[league_draw(&league, s, NAN)]++;
+        for (int i = 0; i < 4; i++) {
+            bool same = members[i].guest == (s >= 2);
+            assert(same ? drawn[i] > 800 : drawn[i] == 0);
+        }
+    }
+
+    // Joining a fifth member evicts the unloaded guest and renumbers slot 0.
+    int slots[4] = {3, 1, 0, 0};
+    memcpy(league.slot_member, slots, sizeof(slots));
+    int joined = league_join(&league, "save-c", NAN, false);
+    assert(joined == 3 && league.size == 4 && !members[joined].guest);
+    assert(league.slot_member[0] == 2 && strcmp(members[2].path, "save-b") == 0);
+    for (int k = 0; k < 100; k++) assert(league_draw(&league, 3, NAN) == 0);
+    printf("guest slots: ok\n");
+}
+
 // Samples rows of a decoder output with cols columns through head and
 // returns the decoded values.
 static std::vector<float> sample_values(const std::vector<float>& dec_host, int rows,
@@ -462,6 +496,7 @@ int main() {
     test_teacher_coef();
     test_pfsp_mix();
     test_hist_policy_head();
+    test_guest_slots();
     printf("test_norm_adv: ok\n");
     return 0;
 }

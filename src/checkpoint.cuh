@@ -150,6 +150,7 @@ void Save(const char* weights_path, Ini* config, PuffeRL* p, League* league) {
         std::string index = std::to_string(i);
         fs::copy_file(league->members[i].path, temporary / ("member-" + index + ".f32"));
         dict_set(state, ("member_elo_" + index).c_str(), league->members[i].elo);
+        dict_set(state, ("member_guest_" + index).c_str(), league->members[i].guest);
     }
     for (int s = 0; s < league->num_slots; ++s) {
         std::string index = std::to_string(s);
@@ -189,7 +190,10 @@ void Load(const char* directory, PuffeRL* p, League* league) {
     for (int i = 0; i < count; ++i) {
         std::string index = std::to_string(i);
         std::string path = fs::absolute(root / ("member-" + index + ".f32")).string();
-        league_join(league, path.c_str(), dict_get(state, ("member_elo_" + index).c_str()));
+        // States saved before guests existed hold none.
+        DictItem* guest = dict_find(state, ("member_guest_" + index).c_str());
+        league_join(league, path.c_str(), dict_get(state, ("member_elo_" + index).c_str()),
+            guest && guest->value != 0);
     }
     league->rng = dict_get(state, "league_rng");
     for (int s = 0; s < league->num_slots; ++s) {
@@ -198,6 +202,8 @@ void Load(const char* directory, PuffeRL* p, League* league) {
         league->slot_step[s] = dict_get(state, ("slot_step_" + index).c_str());
         Require(league->slot_member[s] >= 0 && league->slot_member[s] < count,
             "league slot names no member");
+        Require(league->members[league->slot_member[s]].guest == league_guest_slot(league, s),
+            "league slot holds a member of another shape");
     }
     p->last_log_step = p->global_step;
     Require(cudaDeviceSynchronize() == cudaSuccess, "finish restoring state");

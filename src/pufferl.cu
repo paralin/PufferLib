@@ -2722,6 +2722,24 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         && "num_policies > 1 requires hist_policy_hidden_size and hist_policy_num_layers > 0");
     pufferl->policies = (Policy*)calloc(1, pufferl->num_policies * sizeof(Policy));
 
+    // The last vec.guest_policies opponents take the vec.guest_policy shape,
+    // where -1 inherits the learner's option. Slot 1 always plays the learner's
+    // newest save, so at least one opponent keeps the learner's shape.
+    int guest_policies = std::max(hist_policy_opt(&vec_kwargs, "guest_policies"), 0);
+    int guest_hidden = hist_policy_opt(&vec_kwargs, "guest_policy_hidden_size");
+    bool guest_layer_norm;
+    ValueHead guest_value_head;
+    if (!hist_policy_head(hypers.layer_norm, hypers.value_head,
+            hist_policy_opt(&vec_kwargs, "guest_policy_layer_norm"),
+            hist_policy_opt(&vec_kwargs, "guest_policy_value_bins"),
+            &guest_layer_norm, &guest_value_head)
+            || (guest_policies > 0 && guest_policies > pufferl->num_policies - 2)) {
+        fprintf(stderr, "vec.guest_policies must leave an opponent of the learner's shape; "
+            "vec.guest_policy_layer_norm and vec.guest_policy_value_bins take the "
+            "vec.hist_policy values\n");
+        exit(1);
+    }
+
     int cond_cols = 0;
 #ifdef PUF_CONDITIONAL_GROUPS
     if (hypers.aim_on_combat) {
@@ -2742,9 +2760,11 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         config.num_layers = pol->frozen ? hist_layers : num_layers;
         pol->value_head = hypers.value_head;
         if (pol->frozen) {
-            config.layer_norm = hist_layer_norm;
-            config.value_cols = value_cols(hist_value_head);
-            pol->value_head = hist_value_head;
+            bool guest = b >= pufferl->num_policies - guest_policies;
+            if (guest && guest_hidden > 0) config.hidden_size = guest_hidden;
+            config.layer_norm = guest ? guest_layer_norm : hist_layer_norm;
+            pol->value_head = guest ? guest_value_head : hist_value_head;
+            config.value_cols = value_cols(pol->value_head);
         }
         int slice = vec->policy_layout[b + 1] - vec->policy_layout[b];
         assert(slice > 0 && "policy has no agents");
@@ -3423,6 +3443,8 @@ typedef struct {
     double wins;
     double games;
     double weight;
+    // A guest has the guest slots' shape and plays only there.
+    bool guest;
 } LeagueMember;
 
 // The self-play league. Opponent slot s plays policies[s + 1]. Slot 0 holds
@@ -3432,12 +3454,15 @@ typedef struct {
 // the two when pfsp_mix is positive. The env may
 // report each slot's matches and wins as slot_<s + 1>_matches and
 // slot_<s + 1>_wins; they credit the member loaded in that slot. Without
-// reports, draws are uniform.
+// reports, draws are uniform. The last guest_slots slots take the
+// vec.guest_policy shape and draw only guests, which join from
+// selfplay.guests; the other slots never draw one.
 typedef struct {
     LeagueMember* members;
     int size;
     int max_size;
     int num_slots;
+    int guest_slots;
     bool shortfall;
     bool even;
     bool nash;
@@ -3456,6 +3481,10 @@ static double league_win_rate(const LeagueMember* member) {
     return (member->wins + 0.5) / (member->games + 1);
 }
 
+static bool league_guest_slot(const League* league, int slot) {
+    return slot >= league->num_slots - league->guest_slots;
+}
+
 static bool league_loaded(const League* league, int index) {
     for (int s = 0; s < league->num_slots; s++) {
         if (league->slot_member[s] == index) return true;
@@ -3464,8 +3493,9 @@ static bool league_loaded(const League* league, int index) {
 }
 
 // Adds a save unless present and returns its index. A full league first evicts
-// the unloaded member the learner beats most, the oldest among ties.
-static int league_join(League* league, const char* path, double elo) {
+// the unloaded member the learner beats most, the oldest among ties. Every slot
+// keeps its own member loaded, so an eviction never empties a kind of slot.
+static int league_join(League* league, const char* path, double elo, bool guest) {
     for (int i = 0; i < league->size; i++) {
         if (strcmp(league->members[i].path, path) == 0) return i;
     }
@@ -3486,19 +3516,19 @@ static int league_join(League* league, const char* path, double elo) {
     }
 
     LeagueMember* member = &league->members[league->size];
-    *member = (LeagueMember){.elo = elo, .weight = 1.0};
+    *member = (LeagueMember){.elo = elo, .weight = 1.0, .guest = guest};
     snprintf(member->path, sizeof(member->path), "%s", path);
     return league->size++;
 }
 
 // Reads "elo path" lines, one fixed-rated member each.
-static void league_read_anchors(League* league, const char* file) {
+static void league_read_anchors(League* league, const char* file, bool guest) {
     FILE* fp = fopen(file, "r");
-    assert(fp && "selfplay.anchors must name a readable file");
+    assert(fp && "selfplay.anchors and selfplay.guests must name readable files");
     double elo;
     char path[LEAGUE_PATH_MAX];
     while (fscanf(fp, "%lf %4095s", &elo, path) == 2) {
-        league_join(league, path, elo);
+        league_join(league, path, elo, guest);
     }
     fclose(fp);
 }
@@ -3528,18 +3558,24 @@ static double league_weight(const League* league, int index, double rating) {
     return fmax(0, expected - p) + LEAGUE_SHORTFALL_FLOOR;
 }
 
-// Draws a member by league_weight at the learner's rating.
-static int league_draw(League* league, double rating) {
+// Draws a member of slot's kind by league_weight at the learner's rating.
+static int league_draw(League* league, int slot, double rating) {
+    bool guest = league_guest_slot(league, slot);
     double total = 0;
+    int last = -1;
     for (int i = 0; i < league->size; i++) {
+        if (league->members[i].guest != guest) continue;
         total += league_weight(league, i, rating);
+        last = i;
     }
+    assert(last >= 0 && "a league slot has no member of its shape");
     double target = total * rand_r(&league->rng) / ((double)RAND_MAX + 1);
-    for (int i = 0; i < league->size - 1; i++) {
+    for (int i = 0; i < last; i++) {
+        if (league->members[i].guest != guest) continue;
         target -= league_weight(league, i, rating);
         if (target < 0) return i;
     }
-    return league->size - 1;
+    return last;
 }
 
 // Decays every member's counts to step, then credits each slot's matches
@@ -4042,7 +4078,9 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
     }
     puf_ini_put(ini, "base.reset_every_horizon", "0");
     puf_ini_put(ini, "train.learner", "ppo");
-    // Eval never trains; a teacher would take the enemy's vec.hist_policy_* head.
+    // Eval seats no guests, and never trains; a teacher would take the enemy's
+    // vec.hist_policy_* head.
+    puf_ini_put(ini, "vec.guest_policies", "0");
     puf_ini_put(ini, "train.teacher", "None");
     if (render) {
         puf_ini_put(ini, "train.horizon", "1");
@@ -4137,6 +4175,7 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     int use_selfplay = puf_ini_get(ini, "selfplay", "enabled");
     if (!use_selfplay) {
         puf_ini_put(ini, "vec.num_policies", "1");
+        puf_ini_put(ini, "vec.guest_policies", "0");
         puf_ini_put(ini, "vec.hist_policy_percent", "0");
     } else {
         int npol = puf_ini_get(ini, "vec", "num_policies");
@@ -4207,6 +4246,8 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             puf_save_weights(pufferl, initial_checkpoint);
         }
         league.num_slots = pufferl->num_policies - 1;
+        league.guest_slots = hist_policy_opt(puf_ini_section(ini, "vec", 0), "guest_policies");
+        league.guest_slots = std::max(league.guest_slots, 0);
         league.max_size = puf_ini_get(ini, "selfplay", "max_size");
         assert(league.max_size > league.num_slots
             && "selfplay.max_size must exceed the opponent slots");
@@ -4232,12 +4273,15 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
         if (!resuming) {
             const char* anchors = puf_ini_get_str(ini, "selfplay", "anchors");
             if (strcmp(anchors, "None") != 0) {
-                league_read_anchors(&league, anchors);
+                league_read_anchors(&league, anchors, false);
             }
-            league_play(&league, pufferl, 0, league_join(&league, initial_checkpoint, NAN),
-                league.credit_step);
+            if (league.guest_slots > 0) {
+                league_read_anchors(&league, puf_ini_get_str(ini, "selfplay", "guests"), true);
+            }
+            league_play(&league, pufferl, 0,
+                league_join(&league, initial_checkpoint, NAN, false), league.credit_step);
             for (int s = 1; s < league.num_slots; s++) {
-                league_play(&league, pufferl, s, league_draw(&league, NAN), league.credit_step);
+                league_play(&league, pufferl, s, league_draw(&league, s, NAN), league.credit_step);
             }
         }
     }
@@ -4398,11 +4442,12 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
             double error;
             double elo = league_rating(&league, &error);
             if (saved_checkpoint[0]) {
-                league_play(&league, pufferl, 0, league_join(&league, saved_checkpoint, elo), step);
+                league_play(&league, pufferl, 0,
+                    league_join(&league, saved_checkpoint, elo, false), step);
             }
             for (int s = 1; s < league.num_slots; s++) {
                 if (league.redraw_steps > 0 && step - league.slot_step[s] >= league.redraw_steps) {
-                    league_play(&league, pufferl, s, league_draw(&league, elo), step);
+                    league_play(&league, pufferl, s, league_draw(&league, s, elo), step);
                 }
             }
             dict_set(&new_log, "league/size", league.size);
