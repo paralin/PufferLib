@@ -3492,12 +3492,15 @@ static bool league_loaded(const League* league, int index) {
     return false;
 }
 
-// Adds a save unless present and returns its index. A full league first evicts
-// the unloaded member the learner beats most, the oldest among ties. Every slot
-// keeps its own member loaded, so an eviction never empties a kind of slot.
+// Adds a save unless present and returns its index. One file can join once as a
+// guest and once as a regular member, because each kind plays only its own
+// slots. A full league first evicts the unloaded member the learner beats most,
+// the oldest among ties. Every slot keeps its own member loaded, so an eviction
+// never empties a kind of slot.
 static int league_join(League* league, const char* path, double elo, bool guest) {
     for (int i = 0; i < league->size; i++) {
-        if (strcmp(league->members[i].path, path) == 0) return i;
+        LeagueMember* member = &league->members[i];
+        if (member->guest == guest && strcmp(member->path, path) == 0) return i;
     }
     if (league->size == league->max_size) {
         int evict = -1;

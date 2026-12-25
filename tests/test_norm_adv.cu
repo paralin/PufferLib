@@ -390,6 +390,16 @@ static void test_guest_slots() {
     assert(joined == 3 && league.size == 4 && !members[joined].guest);
     assert(league.slot_member[0] == 2 && strcmp(members[2].path, "save-b") == 0);
     for (int k = 0; k < 100; k++) assert(league_draw(&league, 3, NAN) == 0);
+
+    // One file joins once as a guest and once as a regular member.
+    League both = league;
+    both.size = 0;
+    for (int s = 0; s < 4; s++) both.slot_member[s] = -1;
+    int regular = league_join(&both, "save-a", NAN, false);
+    int guest = league_join(&both, "save-a", NAN, true);
+    assert(regular != guest && both.size == 2);
+    assert(league_join(&both, "save-a", NAN, true) == guest && both.size == 2);
+    assert(league_draw(&both, 0, NAN) == regular && league_draw(&both, 3, NAN) == guest);
     printf("guest slots: ok\n");
 }
 
